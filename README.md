@@ -28,7 +28,7 @@ streamlit run demo_app.py
 ## ⚡ Quick Start
 
 ```python
-from src.quran_phonemizer.core import QuranPhonemizer
+from quran_phonemizer import QuranPhonemizer
 
 # 1. Initialize Engine (Loads DB & FTS5 Index)
 qp = QuranPhonemizer()
@@ -92,6 +92,8 @@ Includes a tokenizer that converts human-readable strings into **Atomic Tokens**
     ```bash
     python src/quran_phonemizer/db_builder.py
     ```
+
+*(Note: When installing via pip in the future, the database will be included automatically)*
 
 ---
 
