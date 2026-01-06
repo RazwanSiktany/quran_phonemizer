@@ -7,25 +7,16 @@ from typing import List, Tuple, Optional, Union
 from .models import AyahUnit, WordUnit, TajweedAnnotation
 from .constants import CONSONANT_MAP, DIACRITIC_MAP, MUQATTAAT_MAP, ATOMIC_TOKEN_MAP
 
-# Setup Logger
 logger = logging.getLogger("QuranPhonemizer")
-# Default to INFO level if not configured externally
-if not logger.hasHandlers():
-    logging.basicConfig(level=logging.INFO)
 
 
 class QuranPhonemizer:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = Path(db_path) if db_path else Path(__file__).parent / "assets" / "quran.db"
-
         if not self.db_path.exists():
-            error_msg = f"Database not found at {self.db_path}. Please run db_builder.py"
-            logger.critical(error_msg)
-            raise FileNotFoundError(error_msg)
-
+            raise FileNotFoundError(f"Database not found at {self.db_path}. Please run db_builder.py")
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
-        logger.info(f"Engine initialized. DB: {self.db_path}")
 
     def _normalize_for_search(self, text: str) -> str:
         text = text.replace('آ', 'ا')
@@ -38,14 +29,12 @@ class QuranPhonemizer:
         words = base_clean.split()
         if not words: return None
 
-        # Candidate generation logic...
         candidates = [base_clean]
         if 'ى' in base_clean: candidates.append(base_clean.replace('ى', 'ي'))
         if 'ي' in base_clean: candidates.append(base_clean.replace('ي', 'ى'))
         if 'ٱ' in base_clean: candidates.append(base_clean.replace('ٱ', 'ا'))
         if 'ا' in base_clean: candidates.append(base_clean.replace('ا', 'ٱ'))
 
-        # Super Normalization
         super_normalized = re.sub(r'[أإٱآ]', 'ا', base_clean)
         if super_normalized != base_clean:
             candidates.append(super_normalized)
@@ -70,11 +59,8 @@ class QuranPhonemizer:
 
                 for cand in candidates_rows:
                     match = self._precise_alignment(cand['surah_num'], cand['ayah_num'], words_search)
-                    if match:
-                        logger.debug(f"Search hit: Surah {cand['surah_num']}, Ayah {cand['ayah_num']}")
-                        return match
-            except sqlite3.OperationalError as e:
-                logger.warning(f"FTS Search operation failed: {e}")
+                    if match: return match
+            except sqlite3.OperationalError:
                 continue
 
         return None
@@ -99,12 +85,9 @@ class QuranPhonemizer:
 
         for i in range(len(db_words) - L + 1):
             subset_db = [x[1] for x in db_words[i:i + L]]
-
-            # 1. Strict Match
             if subset_db == search_words:
                 return (surah, ayah, db_words[i][0], db_words[i + L - 1][0])
 
-            # 2. Relaxed Match
             subset_relaxed = [relax(w) for w in subset_db]
             search_relaxed = [relax(w) for w in search_words]
             if subset_relaxed == search_relaxed:
@@ -136,7 +119,7 @@ class QuranPhonemizer:
         text = re.sub(r'([\u064B-\u0650])\u0651', '\u0651\\1', text)
         if "للَّه" in text: text = text.replace("للَّه", "للَّٰه")
 
-        output, skip_counter, last_vowel_type = [], 0, 'heavy'
+        output, skip_counter, last_v_type = [], 0, 'heavy'
         chars = [c for c in text if
                  c != '\u0640' and not ('\u06D6' <= c <= '\u06E4') and not ('\u06E7' <= c <= '\u06ED')]
 
@@ -159,12 +142,17 @@ class QuranPhonemizer:
                 if next_char == 'ى' and next_next_char == 'ٰ':
                     output.append('aa');
                     skip_counter = 2;
-                    last_vowel_type = 'heavy';
+                    last_v_type = 'heavy';
+                    continue
+                if next_char == 'و' and next_next_char == 'ٰ':
+                    output.append('aa');
+                    skip_counter = 2;
+                    last_v_type = 'heavy';
                     continue
                 if next_char in ['ا', 'ى', 'ٰ', 'آ']:
                     output.append('aa');
                     skip_counter = 1;
-                    last_vowel_type = 'heavy';
+                    last_v_type = 'heavy';
                     continue
 
             phoneme = ""
@@ -182,7 +170,7 @@ class QuranPhonemizer:
                         elif next_char in ['\u0650', '\u064D', 'ي', 'ى']:
                             phoneme = 'r'
                         elif next_char == '\u0652':
-                            phoneme = 'R' if last_vowel_type == 'heavy' else 'r'
+                            phoneme = 'R' if last_v_type == 'heavy' else 'r'
                         else:
                             if is_shadda_next and next_next_char in ['\u064E', '\u064F', '\u064B', '\u064C', 'ا', 'ٰ']:
                                 phoneme = 'R'
@@ -200,10 +188,14 @@ class QuranPhonemizer:
                 if char != '\u0651':
                     phoneme = DIACRITIC_MAP[char]
                     if char in ['\u064E', '\u064F', '\u064B', '\u064C']:
-                        last_vowel_type = 'heavy'
+                        last_v_type = 'heavy'
                     elif char in ['\u0650', '\u064D']:
-                        last_vowel_type = 'light'
-                    if char == '\u064B' and next_char in ['ا', 'ٰ', 'آ']: skip_counter = 1
+                        last_v_type = 'light'
+
+                    # Fix Tanween Fath + Alif/Yaa/Dagger (e.g. naaran, hudan)
+                    # Added 'ى' to skip list to fix 'hudanaa' -> 'hudan'
+                    if char == '\u064B' and next_char in ['ا', 'ٰ', 'آ', 'ى']:
+                        skip_counter = 1
 
             if char == 'و' and next_char == 'ا':
                 skip_counter = 1
@@ -214,11 +206,15 @@ class QuranPhonemizer:
     def apply_tajweed_rules(self, base: str, rules: List[TajweedAnnotation]) -> str:
         if "::" in base and " " in base: return base
         p = base
+
+        QALQ_SET = {'q', 'T', 'b', 'j', 'd'}
+
         for r in [ra.rule.lower() for ra in rules]:
             if "iqlab" in r:
                 p = p.replace('n', 'm') + "ŋ"
             elif "qalqalah" in r:
-                if "_Q" not in p: p += "_Q"
+                if p and p[-1] in QALQ_SET:
+                    if "_Q" not in p: p += "_Q"
             elif "ghunnah" in r or "ikhfa" in r:
                 if "ŋ" not in p: p += "ŋ"
             elif any(x in r for x in ["madd_6", "lazim"]):
@@ -233,32 +229,93 @@ class QuranPhonemizer:
         if "::" in phonemes and " " in phonemes: return phonemes
         text_uthmani = word_input.text_uthmani if isinstance(word_input, WordUnit) else str(word_input)
         uthmani_strip = text_uthmani.strip()
+
+        core_phonemes = phonemes
+        found_markers = []
+        markers = [":::", "::", ":", "_Q", "ŋ"]
+
+        while True:
+            stripped = False
+            for m in markers:
+                if core_phonemes.endswith(m):
+                    core_phonemes = core_phonemes[:-len(m)]
+                    found_markers.insert(0, m)
+                    stripped = True
+                    break
+            if not stripped: break
+
+        restored_suffix = ""
+        for m in found_markers:
+            if m == "ŋ":
+                if core_phonemes.endswith(('nn', 'mm')):
+                    restored_suffix += m
+            elif m == "_Q":
+                pass
+            else:
+                restored_suffix += m
+
+        suffix = restored_suffix
+
         if uthmani_strip.endswith(('ة', 'ةِ', 'ةُ', 'ةَ')):
-            if phonemes.endswith(('t', 'ta', 'ti', 'tu', 'tan', 'tin', 'tun')):
-                phonemes = re.sub(r't(a|i|u|an|in|un)?$', 'h', phonemes)
-                return phonemes
-        if phonemes.endswith('an'): return phonemes[:-2] + 'aa'
-        if phonemes.endswith(('aa', 'ii', 'uu')):
+            if core_phonemes.endswith(('t', 'ta', 'ti', 'tu', 'tan', 'tin', 'tun')):
+                return re.sub(r't(a|i|u|an|in|un)?$', 'h', core_phonemes) + suffix
+
+        if core_phonemes.endswith('an'):
+            return core_phonemes[:-2] + 'aa' + suffix
+
+        if core_phonemes.endswith(('aa', 'ii', 'uu')):
             pass
-        elif phonemes.endswith(('in', 'un')):
-            phonemes = phonemes[:-2]
-        elif phonemes.endswith(('i', 'u', 'a')):
-            phonemes = phonemes[:-1]
+        elif core_phonemes.endswith(('in', 'un')):
+            core_phonemes = core_phonemes[:-2]
+        elif core_phonemes.endswith(('i', 'u', 'a')):
+            core_phonemes = core_phonemes[:-1]
+
         QALQALAH_LETTERS = ['q', 'T', 'b', 'j', 'd']
-        clean_end = phonemes.replace("_Q", "")
-        if clean_end and clean_end[-1] in QALQALAH_LETTERS:
-            if not phonemes.endswith("_Q"): phonemes += "_Q"
-        return phonemes
+        if core_phonemes and core_phonemes[-1] in QALQALAH_LETTERS:
+            if "_Q" not in suffix: suffix += "_Q"
+
+        return core_phonemes + suffix
 
     def _apply_connection_rules(self, current_pho: str, next_pho: str) -> str:
         if not next_pho: return current_pho
         if "::" in current_pho and " " in current_pho: return current_pho
+
+        clean_current = current_pho
+        for m in ["_Q", "ŋ", ":::", "::", ":"]:
+            if clean_current.endswith(m):
+                clean_current = clean_current[:-len(m)]
+
         first_char = next_pho[0] if next_pho else ""
-        if current_pho.endswith('n'):
+
+        if clean_current.endswith('n'):
             if first_char in ['y', 'r', 'm', 'l', 'w', 'n', 'R']:
-                current_pho = current_pho[:-1] + first_char
+                # Check for Idgham Bilaghunnah (L, R)
+                is_bilaghunnah = first_char in ['l', 'r', 'R']
+
+                # Check if next word is ALREADY doubled (contains Shadda)
+                # Heuristic: Starts with doubled char or Heavy counterpart
+                is_next_doubled = False
+                if len(next_pho) >= 2 and next_pho[0] == next_pho[1]: is_next_doubled = True
+                if next_pho.startswith("LL") or next_pho.startswith("RR"): is_next_doubled = True
+
+                prefix, match, suffix = current_pho.rpartition('n')
+                if match == 'n':
+                    # If next is already doubled, we just drop the 'n' (Assimilation)
+                    # e.g. hudan + llil -> huda llil
+                    if is_next_doubled:
+                        replacement = ""
+                    else:
+                        replacement = first_char
+
+                    # Remove Ghunnah if Bilaghunnah (L/R)
+                    if is_bilaghunnah and suffix == 'ŋ':
+                        suffix = ""
+
+                    current_pho = prefix + replacement + suffix
+
             elif first_char == 'b':
-                current_pho = current_pho[:-1] + 'm'
+                prefix, match, suffix = current_pho.rpartition('n')
+                if match == 'n': current_pho = prefix + 'm' + suffix
         return current_pho
 
     def _apply_ibtida_rules(self, word_input: Union[str, WordUnit], phonemes: str) -> str:
@@ -274,21 +331,38 @@ class QuranPhonemizer:
             return '2i' + phonemes
         return phonemes
 
-    def phonemize_text(self, text: str, start_of_sentence: bool = True, end_of_sentence: bool = True) -> str:
+    def phonemize_text(self, text: str, start_of_sentence: bool = True, end_of_sentence: bool = True,
+                       segment_separator: str = " ", apply_stopping_rules: bool = True) -> str:
         match = self._find_snippet_in_db(text)
         words_to_process = []
         is_db_source = False
 
         if match:
-            s, ay, sw, ew = match
-            logger.info(f"Database Match: Surah {s}:{ay} (Words {sw}-{ew})")
-            full_ayah = self.get_ayah(s, ay)
-            words_to_process = [w for w in full_ayah.words if sw <= w.word_position <= ew]
+            surah, ayah, start_w, end_w = match
+            full_ayah = self.get_ayah(surah, ayah)
+            words_to_process = [w for w in full_ayah.words if start_w <= w.word_position <= end_w]
             is_db_source = True
 
-        if not words_to_process:
-            logger.warning(f"No DB match found for input. Using Fallback logic: {text[:30]}...")
-            words_to_process = text.strip().split()
+        else:
+            split_pattern = r'[۝۞\u06DD\u0660-\u0669\d]+'
+            segments = re.split(split_pattern, text)
+            non_empty_segments = [s.strip() for s in segments if s.strip()]
+
+            if len(non_empty_segments) > 1:
+                results = []
+                for i, segment in enumerate(non_empty_segments):
+                    is_first = (i == 0)
+                    is_last = (i == len(non_empty_segments) - 1)
+                    seg_start = start_of_sentence if is_first else (False if not apply_stopping_rules else True)
+                    seg_end = end_of_sentence if is_last else apply_stopping_rules
+                    res = self.phonemize_text(segment, start_of_sentence=seg_start, end_of_sentence=seg_end,
+                                              segment_separator=segment_separator,
+                                              apply_stopping_rules=apply_stopping_rules)
+                    results.append(res)
+                return segment_separator.join(results)
+
+            words_raw = text.strip().split()
+            words_to_process = words_raw
             is_db_source = False
 
         phonemes = []
@@ -313,9 +387,18 @@ class QuranPhonemizer:
             if i > 0 and pho.startswith('llaa'):
                 prev = phonemes[-1] if phonemes else ""
                 if prev.endswith(('a', 'u', 'aa', 'uu', 'w')): pho = pho.replace('ll', 'LL', 1)
-            if i == count - 1 and end_of_sentence: pho = self._apply_stopping_rules(word_ref,
-                                                                                    base_iso if is_db_source else base_iso)
+
+            if i == count - 1:
+                if end_of_sentence:
+                    if is_db_source:
+                        pho = self._apply_stopping_rules(word_ref, base_iso)
+                    else:
+                        pho = self._apply_stopping_rules(word_ref, base_iso)
+                else:
+                    if is_db_source: pho = base_iso
+
             phonemes.append(pho)
+
         return " ".join(phonemes)
 
     def get_ayah(self, surah: int, ayah: int) -> AyahUnit:
